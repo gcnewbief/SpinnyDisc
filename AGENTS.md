@@ -17,6 +17,8 @@ drive and carries on; emits JSONL + HTML reports.
 dotnet build
 dotnet test tests/SpinnyDisc.Core.Tests
 dotnet publish src/SpinnyDisc     -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish/win-x64
+# GUI single-file needs -p:IncludeNativeLibrariesForSelfExtract=true (set in the
+# csproj) — otherwise the released exe dies on DllNotFoundException: libSkiaSharp.
 dotnet publish src/SpinnyDisc.Cli -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -o publish/cli-win-x64
 ```
 Both exes have `requireAdministrator` manifests — raw `\\.\PhysicalDriveN` needs it.
