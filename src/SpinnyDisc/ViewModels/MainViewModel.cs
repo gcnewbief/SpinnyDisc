@@ -2,6 +2,7 @@ using System;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Avalonia.Threading;
@@ -94,6 +95,25 @@ public partial class MainViewModel : ViewModelBase, ITestSink
     [ObservableProperty] public partial bool AutoScrollLog { get; set; } = true;
     [ObservableProperty] public partial string ElapsedText { get; set; } = "";
 
+    // Update check (app-conventions: silent on failure, one ~45s retry).
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasUpdateText))]
+    public partial string UpdateText { get; set; } = "";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(UpdateTip))]
+    public partial string UpdateCss { get; set; } = "";
+    private string? _updateUrl;
+
+    public string? UpdateTip => _updateUrl is null ? null : "open the GitHub release";
+
+    public static string AppVersion { get; } =
+        Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()
+            ?.InformationalVersion?.Split('+')[0] ?? "0.0.0";
+
+    public static string VersionText => $"ssd reliability triage · v{AppVersion}";
+    public bool HasUpdateText => UpdateText.Length > 0;
+
     public bool IsNotRunning => !IsRunning;
     public bool HasReport => ReportPath is not null;
     public bool SelectedDiskIsSystem => SelectedDisk?.IsSystemDisk == true;
@@ -116,6 +136,41 @@ public partial class MainViewModel : ViewModelBase, ITestSink
             ElapsedText = t.TotalHours >= 1 ? t.ToString(@"h\:mm\:ss") : t.ToString(@"mm\:ss");
         };
         Refresh();
+        _ = CheckForUpdateAsync();
+    }
+
+    private async Task CheckForUpdateAsync()
+    {
+        await Task.Delay(1500); // let the window settle first
+        var r = await UpdateCheck.CheckAsync("gcnewbief/SpinnyDisc", AppVersion, CancellationToken.None);
+        if (r is null) // one retry on outright failure, ~45s later
+        {
+            await Task.Delay(45_000);
+            r = await UpdateCheck.CheckAsync("gcnewbief/SpinnyDisc", AppVersion, CancellationToken.None);
+        }
+        if (r is null) return; // stay silent
+
+        Post(() =>
+        {
+            if (r.HasUpdate)
+            {
+                _updateUrl = r.Url;
+                UpdateText = $"⬇ new version: v{r.Version}";
+                UpdateCss = "new";
+            }
+            else
+            {
+                UpdateText = "✓ up to date";
+                UpdateCss = "current";
+            }
+        });
+    }
+
+    [RelayCommand]
+    private void OpenUpdate()
+    {
+        if (_updateUrl is { } u)
+            System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(u) { UseShellExecute = true });
     }
 
     [RelayCommand]

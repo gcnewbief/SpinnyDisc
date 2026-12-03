@@ -12,6 +12,7 @@ if (args.Length == 0 || args[0] is "-h" or "--help")
     Console.WriteLine("""
         SpinnyDisc.Cli — SSD reliability triage
           list                         enumerate physical disks
+          smart <diskNumber>           probe SMART transports and dump diagnostics
           test <diskNumber> [options]  run the test plan
             --destructive              enable write+verify (destroys data!)
             --allow-system-disk        also permit destructive tests on the boot disk
@@ -64,6 +65,19 @@ if (args[0].Equals("list", StringComparison.OrdinalIgnoreCase))
         foreach (var a in d.AncestorIds) Console.WriteLine($"      ancestor: {a}");
     }
     return 0;
+}
+
+if (args[0].Equals("smart", StringComparison.OrdinalIgnoreCase))
+{
+    if (args.Length < 2 || !int.TryParse(args[1], out int sn)) { Console.Error.WriteLine("expected: smart <diskNumber>"); return 2; }
+    var d = DiskEnumerator.Enumerate().FirstOrDefault(d => d.Number == sn);
+    if (d is null) { Console.Error.WriteLine($"disk {sn} not found"); return 3; }
+    Console.WriteLine($"{d.DisplayName}  bus={d.BusType}");
+    var snap = SmartReader.Capture(d, null);
+    Console.WriteLine($"available={snap.Available} transport={snap.Transport} failure={snap.Failure ?? "none"}");
+    foreach (var a in snap.Attempts) Console.WriteLine($"  attempt: {a}");
+    foreach (var kv in snap.Fields) Console.WriteLine($"  {kv.Key} = {kv.Value}");
+    return snap.Available ? 0 : 1;
 }
 
 if (!args[0].Equals("test", StringComparison.OrdinalIgnoreCase) || args.Length < 2 || !int.TryParse(args[1], out int num))

@@ -11,77 +11,239 @@ public sealed record SmartSnapshot
     public string Transport { get; init; } = "none";   // NVMe | ATA | SAT-USB | none
     public string RawHex { get; init; } = "";
     public Dictionary<string, string> Fields { get; init; } = new();
+    public List<string> Attempts { get; init; } = new();
     public string? Failure { get; init; }
 }
 
 public static class SmartReader
 {
     /// <summary>Try every SMART path that makes sense for this bus. Never throws.</summary>
-    public static SmartSnapshot Capture(DiskDescriptor disk, SafeFileHandle h)
+    public static SmartSnapshot Capture(DiskDescriptor disk, SafeFileHandle? h)
     {
+        var attempts = new List<string>();
         try
         {
+            // The engine's handle is read-only + FILE_FLAG_OVERLAPPED. Nearly every
+            // SMART ioctl needs R+W access (ATA_PT_EX, SMART_RCV_DRIVE_DATA,
+            // STORAGE_PROTOCOL_COMMAND), and a null-overlapped DeviceIoControl on an
+            // overlapped handle is a documented grey area — open our own sync handle.
+            using var own = OpenQueryHandle(disk.Path);
+            SafeFileHandle? q = own ?? h;
+            if (own is null)
+                attempts.Add("query handle: CreateFile r+w failed — using engine handle (read-only, overlapped)");
+            if (q is null)
+                return new SmartSnapshot { Available = false, Failure = "no usable handle", Attempts = attempts };
+
             // NVMe log page 0x02 — works on real NVMe and on bridges that pass
-            // STORAGE_PROPERTY_QUERY protocol queries through (RTL9210 does).
-            if (disk.BusType == StorageBusType.Nvme || disk.BusType == StorageBusType.Usb)
-                if (TryNvmeHealth(h) is { } nvme)
-                    return nvme;
+            // STORAGE_PROPERTY_QUERY protocol queries through.
+            if (disk.BusType is StorageBusType.Nvme or StorageBusType.Usb)
+            {
+                if (TryNvmeHealth(q, attempts) is { } nvme)
+                    return nvme with { Attempts = attempts };
+                // Raw NVMe admin command path (stornvme; needs R+W).
+                if (TryNvmeProtocolCommand(q, attempts) is { } nvme3)
+                    return nvme3 with { Attempts = attempts };
+            }
 
-            if (disk.BusType is StorageBusType.Sata or StorageBusType.Ata or StorageBusType.Raid)
-                if (TryAtaSmart(h) is { } ata)
-                    return ata with { Transport = "ATA" };
+            if (disk.BusType is StorageBusType.Sata or StorageBusType.Ata
+                or StorageBusType.Raid or StorageBusType.Sas)
+                if (TryAtaSmart(q, attempts) is { } ata)
+                    return ata with { Transport = "ATA", Attempts = attempts };
 
-            // USB: SAT ATA pass-through (many SATA bridges support it).
+            // USB: SAT ATA pass-through (many SATA bridges support it), plus
+            // the Realtek NVMe tunnel for RTL9210-class bridges.
             if (disk.BusType == StorageBusType.Usb)
             {
-                if (TryAtaSmart(h) is { } sat)
-                    return sat with { Transport = "SAT-USB" };
-                if (TryLegacySmart(h) is { } legacy)
-                    return legacy with { Transport = "SAT-USB(legacy)" };
+                if (disk.UsbVidPid?.Contains("0BDA", StringComparison.OrdinalIgnoreCase) == true
+                    && TryRtl9210Smart(q, attempts) is { } rtl)
+                    return rtl with { Attempts = attempts };
+                if (TryAtaSmart(q, attempts) is { } sat)
+                    return sat with { Transport = "SAT-USB", Attempts = attempts };
+                if (TryLegacySmart(q, attempts) is { } legacy)
+                    return legacy with { Transport = "SAT-USB(legacy)", Attempts = attempts };
             }
 
             // Last resort for anything else.
-            if (TryAtaSmart(h) is { } any)
-                return any with { Transport = "ATA" };
+            if (TryAtaSmart(q, attempts) is { } any)
+                return any with { Transport = "ATA", Attempts = attempts };
+            if (TryLegacySmart(q, attempts) is { } leg)
+                return leg with { Transport = "legacy", Attempts = attempts };
 
-            return new SmartSnapshot { Available = false, Failure = "no transport succeeded" };
+            return new SmartSnapshot { Available = false, Failure = "no transport succeeded", Attempts = attempts };
         }
         catch (Exception ex)
         {
-            return new SmartSnapshot { Available = false, Failure = ex.Message };
+            return new SmartSnapshot { Available = false, Failure = ex.Message, Attempts = attempts };
         }
+    }
+
+    /// <summary>Synchronous GENERIC_READ|GENERIC_WRITE handle for ioctls. Null on failure.</summary>
+    public static SafeFileHandle? OpenQueryHandle(string path)
+    {
+        var h = Kernel32.CreateFile(path,
+            Kernel32.GENERIC_READ | Kernel32.GENERIC_WRITE,
+            Kernel32.FILE_SHARE_READ | Kernel32.FILE_SHARE_WRITE,
+            IntPtr.Zero, Kernel32.OPEN_EXISTING, 0, IntPtr.Zero);
+        if (h.IsInvalid) { h.Dispose(); return null; }
+        return h;
     }
 
     // ---------------- NVMe ----------------
 
-    private static unsafe SmartSnapshot? TryNvmeHealth(SafeFileHandle h)
+    private static SmartSnapshot? TryNvmeHealth(SafeFileHandle h, List<string> log)
     {
-        // STORAGE_PROPERTY_QUERY + STORAGE_PROTOCOL_SPECIFIC_DATA
-        var input = new byte[8 + Marshal.SizeOf<StorageProtocolSpecificData>()];
-        BitConverter.GetBytes(Ioctl.StorageDeviceProtocolSpecificProperty).CopyTo(input, 0);
-        BitConverter.GetBytes(Ioctl.PropertyStandardQuery).CopyTo(input, 4);
+        // SMART/health (lid 0x02) is a controller-scope log page — the adapter
+        // property is the documented target; some stacks also accept the
+        // device/namespace query, so try both.
+        return TryNvmeHealthProperty(h, Ioctl.StorageAdapterProtocolSpecificProperty, "nvme-prop49", log)
+            ?? TryNvmeHealthProperty(h, Ioctl.StorageDeviceProtocolSpecificProperty, "nvme-prop50", log);
+    }
+
+    private static unsafe SmartSnapshot? TryNvmeHealthProperty(SafeFileHandle h, int propertyId, string tag, List<string> log)
+    {
+        // One buffer holds query + spec + the protocol-data area — stornvme
+        // requires the data region to exist in the input buffer.
+        int specLen = Marshal.SizeOf<StorageProtocolSpecificData>();      // 40
+        var io = new byte[8 + specLen + 512];
+        BitConverter.GetBytes(propertyId).CopyTo(io, 0);
+        BitConverter.GetBytes(Ioctl.PropertyStandardQuery).CopyTo(io, 4);
         var spec = new StorageProtocolSpecificData
         {
             ProtocolType = Ioctl.ProtocolTypeNvme,
             DataType = Ioctl.NVMeDataTypeLogPage,
-            ProtocolSpecificRequestValue = Ioctl.NVMeLogPageSmartHealth,
-            ProtocolSpecificRequestValue2 = 0,
+            ProtocolDataRequestValue = Ioctl.NVMeLogPageSmartHealth,
+            ProtocolDataRequestSubValue = 0,                 // log page offset, low 32 bits
+            ProtocolDataOffset = (uint)specLen,              // data area, relative to spec start
+            ProtocolDataLength = 512,
+            ProtocolDataRequestSubValue2 = 0,                // log page offset, high 32 bits
+            ProtocolDataRequestSubValue3 = 0,                // log specific identifier
+            ProtocolDataRequestSubValue4 = 0,                // STORAGE_PROTOCOL_DATA_SUBVALUE_GET_LOG_PAGE
         };
-        MemoryMarshal.Write(input.AsSpan(8), in spec);
+        MemoryMarshal.Write(io.AsSpan(8), in spec);
 
-        var output = new byte[8 + 24 + 12 + 512];
-        if (!DiskIoctl.Send(h, Ioctl.IOCTL_STORAGE_QUERY_PROPERTY, input, output, out int ret, out int err)
-            || ret < 48)
+        if (!DiskIoctl.Send(h, Ioctl.IOCTL_STORAGE_QUERY_PROPERTY, io, io, out int ret, out int err))
+        {
+            log.Add($"{tag}: DeviceIoControl failed win32={err}");
             return null;
-
-        // STORAGE_PROTOCOL_DATA_DESCRIPTOR: Version, Size, ProtocolSpecific(24),
-        // ProtocolDataOffset, ProtocolDataSize, ProtocolDataLength
-        int off = (int)BitConverter.ToUInt32(output, 32);
-        int len = (int)BitConverter.ToUInt32(output, 36);
-        if (off <= 0 || len < 512 || off + 512 > output.Length)
+        }
+        if (ret < 48)
+        {
+            log.Add($"{tag}: short response ret={ret}");
             return null;
+        }
 
-        var log = output.AsSpan(off, 512);
+        // Out: STORAGE_PROTOCOL_DATA_DESCRIPTOR = Version+Size+SpecData(40)+data.
+        // ProtocolDataOffset is relative to the spec block (echoed at +8).
+        int off = (int)BitConverter.ToUInt32(io, 8 + 16);
+        int len = (int)BitConverter.ToUInt32(io, 8 + 20);
+        int abs = 8 + off;
+        if (off <= 0 || len < 512 || abs + 512 > ret)
+        {
+            log.Add($"{tag}: bad descriptor ret={ret} dataOff={off} dataLen={len}");
+            return null;
+        }
+        return NvmeHealthSnapshot(io.AsSpan(abs, 512), "NVMe");
+    }
+
+    // ---------------- NVMe-over-SCSI vendor tunnels (USB bridges) ----------------
+
+    /// <summary>
+    /// Realtek RTL9210 NVMe tunnel: SCSI CDB 0xE4 wraps an NVMe admin command
+    /// (as implemented by smartmontools -d sntrealtek). The bridge only
+    /// supports Identify + Get Log Page; log reads cap at 0x200 bytes.
+    /// </summary>
+    private static SmartSnapshot? TryRtl9210Smart(SafeFileHandle h, List<string> log)
+    {
+        const string tag = "rtl9210";
+        // Get Log Page (opcode 0x02), lid=0x02 in cdw10 low byte, 512 bytes.
+        var raw = ScsiPassThrough(h, nvmeOpcode: 0x02, cdw10: 0x02, dataLen: 512, log, tag);
+        return raw is null ? null : NvmeHealthSnapshot(raw, "NVMe-RTL9210");
+    }
+
+    /// <summary>SCSI_PASS_THROUGH with the Realtek NVMe tunnel CDB.</summary>
+    private static unsafe byte[]? ScsiPassThrough(SafeFileHandle h, byte nvmeOpcode,
+        uint cdw10, uint dataLen, List<string> log, string tag)
+    {
+        int sptLen = Marshal.SizeOf<ScsiPassThrough>();
+        var io = new byte[sptLen + (int)dataLen];
+        ref var s = ref MemoryMarshal.AsRef<ScsiPassThrough>(io.AsSpan());
+        s.Length = (ushort)sptLen;
+        s.CdbLength = 16;
+        s.DataIn = Ioctl.SCSI_IOCTL_DATA_IN;
+        s.DataTransferLength = dataLen;
+        s.TimeOutValue = 20;
+        s.DataBufferOffset = (nuint)sptLen;
+        // CDB 0xE4: [0]=0xE4 [1..2]=data length LE [3]=NVMe opcode [4]=cdw10 low byte
+        s.Cdb[0] = 0xE4;
+        s.Cdb[1] = (byte)dataLen;
+        s.Cdb[2] = (byte)(dataLen >> 8);
+        s.Cdb[3] = nvmeOpcode;
+        s.Cdb[4] = (byte)cdw10;
+
+        var outBuf = new byte[io.Length];
+        if (!DiskIoctl.Send(h, Ioctl.IOCTL_SCSI_PASS_THROUGH, io, outBuf, out int ret, out int err))
+        {
+            log.Add($"{tag}: DeviceIoControl failed win32={err}");
+            return null;
+        }
+        var r = MemoryMarshal.Read<ScsiPassThrough>(outBuf);
+        if (r.ScsiStatus != 0 || ret < sptLen + (int)Math.Min(dataLen, 1u))
+        {
+            log.Add($"{tag}: scsi status={r.ScsiStatus} ret={ret}");
+            return null;
+        }
+        return outBuf[sptLen..(sptLen + (int)dataLen)];
+    }
+
+    /// <summary>Get Log Page via IOCTL_STORAGE_PROTOCOL_COMMAND — needs R+W, stornvme only.</summary>
+    private static unsafe SmartSnapshot? TryNvmeProtocolCommand(SafeFileHandle h, List<string> log)
+    {
+        const string tag = "nvme-cmd";
+        const uint CmdLen = Ioctl.STORAGE_PROTOCOL_COMMAND_LENGTH_NVME;   // 64
+        const uint DataLen = 512;
+        int hdr = Ioctl.StorageProtocolCommandSize;                       // 80
+        var io = new byte[hdr + (int)(CmdLen + DataLen)];
+        var cmd = new StorageProtocolCommand
+        {
+            Version = Ioctl.STORAGE_PROTOCOL_STRUCTURE_VERSION,
+            Length = (uint)hdr,
+            ProtocolType = Ioctl.ProtocolTypeNvme,
+            Flags = Ioctl.STORAGE_PROTOCOL_COMMAND_FLAG_ADAPTER_REQUEST,
+            CommandLength = CmdLen,
+            DataFromDeviceTransferLength = DataLen,
+            TimeOutValue = 10,
+            DataFromDeviceBufferOffset = (uint)(hdr + CmdLen),
+            CommandSpecific = Ioctl.STORAGE_PROTOCOL_SPECIFIC_NVME_ADMIN_COMMAND,
+        };
+        MemoryMarshal.Write(io.AsSpan(), in cmd);
+
+        // 64-byte NVMe admin command: Get Log Page, SMART/health (lid 0x02), 512B.
+        io[hdr] = 0x02;                                              // CDW0 opcode
+        BitConverter.GetBytes(0xFFFFFFFFu).CopyTo(io, hdr + 4);      // NSID = broadcast
+        BitConverter.GetBytes(0x007F0002u).CopyTo(io, hdr + 40);     // CDW10: NUMDL=127 | LID=2
+
+        if (!DiskIoctl.Send(h, Ioctl.IOCTL_STORAGE_PROTOCOL_COMMAND, io, io, out int ret, out int err))
+        {
+            log.Add($"{tag}: DeviceIoControl failed win32={err}");
+            return null;
+        }
+        var r = MemoryMarshal.Read<StorageProtocolCommand>(io);
+        if (r.ReturnStatus != Ioctl.STORAGE_PROTOCOL_STATUS_SUCCESS || r.ErrorCode != 0)
+        {
+            log.Add($"{tag}: ReturnStatus={r.ReturnStatus} ErrorCode={r.ErrorCode} ret={ret}");
+            return null;
+        }
+        int off = (int)r.DataFromDeviceBufferOffset;
+        if (off <= 0 || off + 512 > io.Length)
+        {
+            log.Add($"{tag}: bad data offset={off} ret={ret}");
+            return null;
+        }
+        return NvmeHealthSnapshot(io.AsSpan(off, 512), "NVMe");
+    }
+
+    private static SmartSnapshot NvmeHealthSnapshot(ReadOnlySpan<byte> log, string transport)
+    {
         var fields = new Dictionary<string, string>
         {
             ["CriticalWarning"] = $"0x{log[0]:X2}",
@@ -100,7 +262,7 @@ public static class SmartReader
         return new SmartSnapshot
         {
             Available = true,
-            Transport = "NVMe",
+            Transport = transport,
             RawHex = Convert.ToHexString(log),
             Fields = fields,
         };
@@ -111,21 +273,27 @@ public static class SmartReader
 
     // ---------------- ATA SMART via ATA_PASS_THROUGH_EX (direct or SAT) ----------------
 
-    private static unsafe SmartSnapshot? TryAtaSmart(SafeFileHandle h)
+    private static unsafe SmartSnapshot? TryAtaSmart(SafeFileHandle h, List<string> log)
     {
-        var raw = AtaPassThrough(h, feature: Ioctl.SMART_READ_ATTRIBUTES, command: Ioctl.ATA_CMD_SMART, dataLen: 512);
+        const string tag = "ata-pt";
+        var raw = AtaPassThrough(h, feature: Ioctl.SMART_READ_ATTRIBUTES, command: Ioctl.ATA_CMD_SMART, dataLen: 512, log, tag);
         if (raw is null)
         {
             // SMART may be disabled — try enabling, then re-read.
-            if (AtaPassThrough(h, Ioctl.SMART_ENABLE_OPERATIONS, Ioctl.ATA_CMD_SMART, 0) is not null)
-                raw = AtaPassThrough(h, Ioctl.SMART_READ_ATTRIBUTES, Ioctl.ATA_CMD_SMART, 512);
+            if (AtaPassThrough(h, Ioctl.SMART_ENABLE_OPERATIONS, Ioctl.ATA_CMD_SMART, 0, log, tag) is not null)
+                raw = AtaPassThrough(h, Ioctl.SMART_READ_ATTRIBUTES, Ioctl.ATA_CMD_SMART, 512, log, tag);
         }
         if (raw is null) return null;
 
         var fields = ParseAtaAttributes(raw);
+        if (fields.Count == 0)
+        {
+            log.Add($"{tag}: 512B returned but no attributes parsed (bridge garbage?)");
+            return null;
+        }
         return new SmartSnapshot
         {
-            Available = fields.Count > 0,
+            Available = true,
             RawHex = Convert.ToHexString(raw),
             Fields = fields,
         };
@@ -158,7 +326,8 @@ public static class SmartReader
     }
 
     private static unsafe byte[]? AtaPassThrough(SafeFileHandle h, byte feature, byte command,
-        uint dataLen, byte lbaMid = Ioctl.SMART_CYL_LOW, byte lbaHigh = Ioctl.SMART_CYL_HIGH,
+        uint dataLen, List<string>? log = null, string? tag = null,
+        byte lbaMid = Ioctl.SMART_CYL_LOW, byte lbaHigh = Ioctl.SMART_CYL_HIGH,
         byte sectorCount = 1, byte device = 0xA0)
     {
         int bufLen = Ioctl.AtaPassThroughExSize + (int)Math.Max(dataLen, 1);
@@ -177,8 +346,17 @@ public static class SmartReader
         ap.CurrentTaskFile[6] = command;
 
         var outBuf = new byte[bufLen];
-        if (!DiskIoctl.Send(h, Ioctl.IOCTL_ATA_PASS_THROUGH_EX, io, outBuf, out int ret, out _) || ret < Ioctl.AtaPassThroughExSize)
+        if (!DiskIoctl.Send(h, Ioctl.IOCTL_ATA_PASS_THROUGH_EX, io, outBuf, out int ret, out int err))
+        {
+            if (log is not null && (log.Count == 0 || !log[^1].StartsWith($"{tag}:")))
+                log.Add($"{tag}: DeviceIoControl failed win32={err}");
             return null;
+        }
+        if (ret < Ioctl.AtaPassThroughExSize)
+        {
+            log?.Add($"{tag}: short response ret={ret}");
+            return null;
+        }
         return dataLen > 0 ? outBuf[Ioctl.AtaPassThroughExSize..(Ioctl.AtaPassThroughExSize + (int)dataLen)] : outBuf;
     }
 
@@ -226,8 +404,9 @@ public static class SmartReader
 
     // ---------------- Legacy SMART_RCV_DRIVE_DATA ----------------
 
-    private static unsafe SmartSnapshot? TryLegacySmart(SafeFileHandle h)
+    private static unsafe SmartSnapshot? TryLegacySmart(SafeFileHandle h, List<string> log)
     {
+        const string tag = "smart-rcv";
         var input = new byte[Marshal.SizeOf<SendCmdInParams>()];
         ref var sc = ref MemoryMarshal.AsRef<SendCmdInParams>(input.AsSpan());
         sc.cBufferSize = 512;
@@ -238,14 +417,25 @@ public static class SmartReader
         sc.irDriveRegs.Command = Ioctl.ATA_CMD_SMART;
 
         var output = new byte[Marshal.SizeOf<SendCmdInParams>() + 16 + 512];
-        if (!DiskIoctl.Send(h, Ioctl.SMART_RCV_DRIVE_DATA, input, output, out int ret, out _)
-            || ret < output.Length - 512)
+        if (!DiskIoctl.Send(h, Ioctl.SMART_RCV_DRIVE_DATA, input, output, out int ret, out int err))
+        {
+            log.Add($"{tag}: DeviceIoControl failed win32={err}");
             return null;
+        }
+        if (ret < output.Length - 512)
+        {
+            log.Add($"{tag}: short response ret={ret}");
+            return null;
+        }
 
         // SENDCMDOUTPARAMS: cBufferSize(4) + DRIVERSTATUS(8: bDriverError,bIDEStatus,res[2],dwReserved[2]) then data
         var raw = output[^512..];
         var fields = ParseAtaAttributes(raw);
-        if (fields.Count == 0) return null;
+        if (fields.Count == 0)
+        {
+            log.Add($"{tag}: 512B returned but no attributes parsed");
+            return null;
+        }
         return new SmartSnapshot { Available = true, RawHex = Convert.ToHexString(raw), Fields = fields };
     }
 }

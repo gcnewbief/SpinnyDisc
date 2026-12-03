@@ -8,7 +8,7 @@ public enum ResetMethod
 {
     None,
     StorageResetDevice,   // IOCTL_STORAGE_RESET_DEVICE — usbstor port reset
-    NvmeProtocolReset,    // STORAGE_PROTOCOL_COMMAND + NVME_RESET flag
+    NvmeProtocolReset,    // (legacy name — stornvme reset goes through StorageResetDevice)
     AtaDeviceReset,       // ATA 0x08 via pass-through
     DevnodeRestart,       // SetupAPI disable/enable of a parent devnode
 }
@@ -34,9 +34,9 @@ public static class DeviceResetter
             {
                 StorageBusType.Usb => TryStorageReset(dyingHandle)
                     ? ResetMethod.StorageResetDevice : ResetMethod.None,
-                StorageBusType.Nvme => TryNvmeReset(dyingHandle)
-                    ? ResetMethod.NvmeProtocolReset : ResetMethod.None,
-                StorageBusType.Sata or StorageBusType.Ata => SmartReader.TryAtaDeviceReset(dyingHandle)
+                StorageBusType.Nvme => TryStorageReset(dyingHandle)
+                    ? ResetMethod.StorageResetDevice : ResetMethod.None,
+                StorageBusType.Sata or StorageBusType.Ata => TryAtaReset(disk, dyingHandle)
                     ? ResetMethod.AtaDeviceReset : ResetMethod.None,
                 _ => TryStorageReset(dyingHandle) ? ResetMethod.StorageResetDevice : ResetMethod.None,
             };
@@ -116,24 +116,16 @@ public static class DeviceResetter
         return null;
     }
 
-    /// <summary>IOCTL_STORAGE_RESET_DEVICE on an open disk handle (usbstor supports it).</summary>
+    /// <summary>IOCTL_STORAGE_RESET_DEVICE on an open disk handle (usbstor + stornvme support it).</summary>
     private static unsafe bool TryStorageReset(SafeFileHandle h)
     {
         return DiskIoctl.Send(h, Ioctl.IOCTL_STORAGE_RESET_DEVICE, default, default, out _, out _);
     }
 
-    /// <summary>NVMe controller reset via STORAGE_PROTOCOL_COMMAND + NVME_RESET flag.</summary>
-    private static unsafe bool TryNvmeReset(SafeFileHandle h)
+    /// <summary>ATA DEVICE RESET — needs R+W, which the engine's read handle lacks.</summary>
+    private static bool TryAtaReset(DiskDescriptor disk, SafeFileHandle dyingHandle)
     {
-        var io = new byte[Ioctl.StorageProtocolCommandSize];
-        ref var cmd = ref MemoryMarshal.AsRef<StorageProtocolCommand>(io.AsSpan());
-        cmd.Version = (uint)Ioctl.StorageProtocolCommandSize;
-        cmd.Length = (uint)io.Length;
-        cmd.ProtocolType = Ioctl.ProtocolTypeNvme;
-        cmd.Flags = Ioctl.STORAGE_PROTOCOL_COMMAND_FLAG_NVME_RESET;
-        cmd.TimeOutValue = 10;
-        cmd.ProtocolSpecific.ProtocolType = Ioctl.ProtocolTypeNvme;
-
-        return DiskIoctl.Send(h, Ioctl.IOCTL_STORAGE_PROTOCOL_COMMAND, io, io, out _, out _);
+        using var qh = SmartReader.OpenQueryHandle(disk.Path);
+        return SmartReader.TryAtaDeviceReset(qh ?? dyingHandle);
     }
 }

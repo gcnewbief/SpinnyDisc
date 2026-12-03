@@ -34,11 +34,29 @@ Output redirected by PowerShell `*>` is UTF-16 — read with `iconv -f UTF-16LE`
 - PDO names aren't always `\Device\HarddiskN` — map interface→disk via
   `IOCTL_STORAGE_GET_DEVICE_NUMBER` on the interface path.
 - `ATA_PASS_THROUGH_EX` = 48 bytes on x64 (nuint alignment), not 44.
-- `STORAGE_PROTOCOL_COMMAND` = 96 bytes (18 DWORDs + ProtocolSpecific).
+- `STORAGE_PROTOCOL_SPECIFIC_DATA` = 40 bytes (10 ULONGs, NOT 6). Query input
+  must set `ProtocolDataOffset` (=sizeof(spec)=40) + `ProtocolDataLength`
+  (>=512) — zeros get ERROR_INVALID_PARAMETER from stornvme — and the in-buffer
+  must include the protocol-data region (query+spec+data = 560 B for SMART).
+  In the echoed descriptor, `ProtocolDataOffset` is relative to the spec block
+  (add 8 for absolute buffer offset).
+- `STORAGE_PROTOCOL_COMMAND` = 80-byte header + Command[]: `Version`=1
+  (STORAGE_PROTOCOL_STRUCTURE_VERSION, not sizeof), `Length`=80,
+  `ReturnStatus` success = 1 (SUCCESS, not 0), `CommandSpecific`=
+  NVME_ADMIN_COMMAND=1. There is NO NVME_RESET flag — invented constants get
+  INVALID_PARAMETER; NVMe controller reset = IOCTL_STORAGE_RESET_DEVICE
+  (stornvme maps it; it's FILE_READ so a read-only handle works).
+- SMART ioctls need R+W handles (ATA_PT_EX, SMART_RCV_DRIVE_DATA,
+  STORAGE_PROTOCOL_COMMAND all use FILE_READ_ACCESS|FILE_WRITE_ACCESS).
+  The engine's handle is read-only + OVERLAPPED → `SmartReader.OpenQueryHandle`
+  opens a dedicated sync R+W handle for all SMART/identify ioctls.
 - CsWin32 generates mixed friendly/raw overloads — check compile errors for which
   one resolved (SafeHandle vs HDEVINFO, ref vs pointer).
-- RTL9210 USB bridge (VID_0BDA&PID_9210): presents disk as SCSI, does NOT forward
-  SMART via ATA_PT or NVMe STORAGE_PROPERTY_QUERY to usermode → "SMART unavailable".
+- RTL9210 USB bridge (VID_0BDA&PID_9210): presents disk as SCSI; standard storage
+  ioctls (ATA_PT, SMART_RCV, STORAGE_QUERY_PROPERTY, PROTOCOL_COMMAND) all fail.
+  SMART works via the Realtek vendor SCSI tunnel (SCSI_PT, CDB 0xE4 + NVMe admin;
+  Identify + Get Log Page only, ≤512-byte data) — same trick as smartmontools
+  `sntrealtek`. Verified: full health log from a 256 GB NVMe behind ANYOYO EC-SP02.
 - Timed-out overlapped requests: OVERLAPPED+buffer stay kernel-owned → leak them
   (bounded by MaxHangs) until a reset flushes IRPs.
 
@@ -50,7 +68,7 @@ Output redirected by PowerShell `*>` is UTF-16 — read with `iconv -f UTF-16LE`
   internal test drive can be disk 0 while the To Go stick is protected.
 
 ## Known limits / future work
-- SMART over USB is bridge-lottery (RTL9210 = unavailable in usermode).
+- SMART over USB is bridge-lottery (RTL9210 works via vendor tunnel; others may not).
 - QD1 I/O only; a queue-depth stress phase would pressure firmware harder.
 - SATA AHCI port reset has no clean usermode path — falls back to devnode restart.
 - DiskEnumerator itself can block on a truly wedged device (Windows' Get-Disk
@@ -94,3 +112,15 @@ Output redirected by PowerShell `*>` is UTF-16 — read with `iconv -f UTF-16LE`
 - Tooltips on all options; elapsed mm:ss in run row; log pane clipped + scrolls
   horizontally; output path ellipsizes.
 
+
+## Conventions / TODO pointers
+
+Shared standards live in `..\app-conventions\` (`theme.md`,
+`update-check.md`, `release-flow.md`).
+
+- Update check implemented per `update-check.md`: `UpdateCheck.cs` +
+  header label (silent fail, one 45s retry). Version lives in
+  `src/SpinnyDisc/SpinnyDisc.csproj` (`<Version>`).
+- Release flow: `dotnet publish` both projects per the commands above, then
+  `gh release create` with SpinnyDisc.exe + SpinnyDisc.Cli.exe (push.py/
+  release.py from the convention work too if needed).

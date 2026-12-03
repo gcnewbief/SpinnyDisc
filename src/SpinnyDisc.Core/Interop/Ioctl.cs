@@ -49,6 +49,12 @@ internal static class Ioctl
     public static readonly uint IOCTL_ATA_PASS_THROUGH_EX = CtlCode(IOCTL_SCSI_BASE, 0x040d, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
     public static readonly uint IOCTL_SCSI_PASS_THROUGH_DIRECT = CtlCode(IOCTL_SCSI_BASE, 0x0405, METHOD_IN_DIRECT | METHOD_OUT_DIRECT, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
     public static readonly uint IOCTL_SCSI_GET_ADDRESS = CtlCode(IOCTL_SCSI_BASE, 0x0406, METHOD_BUFFERED, FILE_ANY_ACCESS);
+    public static readonly uint IOCTL_SCSI_PASS_THROUGH = CtlCode(IOCTL_SCSI_BASE, 0x0401, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS);
+
+    // SCSI_PASS_THROUGH DataIn values
+    public const byte SCSI_IOCTL_DATA_OUT = 0;
+    public const byte SCSI_IOCTL_DATA_IN = 1;
+    public const byte SCSI_IOCTL_DATA_UNSPECIFIED = 2;
 
     // ntddvol.h / winioctl.h
     public static readonly uint IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = CtlCode(IOCTL_VOLUME_BASE, 0x0000, METHOD_BUFFERED, FILE_ANY_ACCESS);
@@ -93,9 +99,12 @@ internal static class Ioctl
     public const byte NVMeLogPageErrorInfo = 0x01;
     public const byte NVMeLogPageSmartHealth = 0x02;
 
-    // STORAGE_PROTOCOL_COMMAND flags
+    // STORAGE_PROTOCOL_COMMAND flags / values
     public const uint STORAGE_PROTOCOL_COMMAND_FLAG_ADAPTER_REQUEST = 0x80000000;
-    public const uint STORAGE_PROTOCOL_COMMAND_FLAG_NVME_RESET = 0x00000001;
+    public const uint STORAGE_PROTOCOL_STRUCTURE_VERSION = 0x1;
+    public const uint STORAGE_PROTOCOL_SPECIFIC_NVME_ADMIN_COMMAND = 0x01;
+    public const uint STORAGE_PROTOCOL_STATUS_SUCCESS = 0x1;
+    public const uint STORAGE_PROTOCOL_COMMAND_LENGTH_NVME = 0x40;
 
     // ATA flags (ntddscsi.h)
     public const ushort ATA_FLAGS_DRDY_REQUIRED = 0x01;
@@ -246,49 +255,71 @@ internal struct DiskExtent
 internal struct StorageProtocolSpecificData
 {
     public int ProtocolType;
-    public int DataType;
-    public uint ProtocolSpecificRequestValue;
-    public uint ProtocolSpecificRequestValue2;
-    public uint ProtocolSpecificRequestValue3;
-    public uint ProtocolSpecificRequestValue4;
+    public uint DataType;
+    public uint ProtocolDataRequestValue;
+    public uint ProtocolDataRequestSubValue;
+    public uint ProtocolDataOffset;            // offset of data buffer from start of the enclosing descriptor
+    public uint ProtocolDataLength;            // must be >= 512 for queries
+    public uint FixedProtocolReturnData;
+    public uint ProtocolDataRequestSubValue2;
+    public uint ProtocolDataRequestSubValue3;
+    public uint ProtocolDataRequestSubValue4;
 }
 
+/// <summary>Version + Size + ProtocolSpecificData(40); ProtocolData[] follows at ProtocolDataOffset.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct StorageProtocolDataDescriptor
 {
     public uint Version;
     public uint Size;
     public StorageProtocolSpecificData ProtocolSpecific;
-    public uint ProtocolDataOffset;
-    public uint ProtocolDataSize;
-    public uint ProtocolDataLength;
     // byte ProtocolData[] follows
 }
 
-/// <summary>STORAGE_PROTOCOL_COMMAND — command buffer follows the header.</summary>
+/// <summary>STORAGE_PROTOCOL_COMMAND — 80-byte header, command buffer follows.</summary>
 [StructLayout(LayoutKind.Sequential)]
 internal struct StorageProtocolCommand
 {
-    public uint Version;                  // sizeof(STORAGE_PROTOCOL_COMMAND)
-    public uint Length;                   // header + command bytes
+    public uint Version;                  // STORAGE_PROTOCOL_STRUCTURE_VERSION = 1
+    public uint Length;                   // sizeof(STORAGE_PROTOCOL_COMMAND)
     public int ProtocolType;
     public uint Flags;
-    public uint ReturnStatus;
+    public uint ReturnStatus;             // STORAGE_PROTOCOL_STATUS_*
     public uint ErrorCode;
     public uint CommandLength;
     public uint ErrorInfoLength;
     public uint DataToDeviceTransferLength;
     public uint DataFromDeviceTransferLength;
     public uint TimeOutValue;
-    public uint ErrorInfoOffset;
+    public uint ErrorInfoOffset;          // pointer-aligned offsets from buffer start
     public uint DataToDeviceBufferOffset;
     public uint DataFromDeviceBufferOffset;
-    public uint CommandSpecific;
+    public uint CommandSpecific;          // STORAGE_PROTOCOL_SPECIFIC_NVME_*
     public uint Reserved0;
     public uint FixedProtocolReturnData;
-    public uint ReturnDataLength;
-    public StorageProtocolSpecificData ProtocolSpecific;
-    // byte Command[] follows
+    public uint FixedProtocolReturnData2;
+    public uint Reserved1a;
+    public uint Reserved1b;
+    // byte Command[CommandLength] follows
+}
+
+/// <summary>SCSI_PASS_THROUGH — data buffer sits at DataBufferOffset inside the same allocation.</summary>
+[StructLayout(LayoutKind.Sequential)]
+internal unsafe struct ScsiPassThrough
+{
+    public ushort Length;                 // sizeof
+    public byte ScsiStatus;
+    public byte PathId;
+    public byte TargetId;
+    public byte Lun;
+    public byte CdbLength;
+    public byte SenseInfoLength;
+    public byte DataIn;                   // SCSI_IOCTL_DATA_*
+    public uint DataTransferLength;
+    public uint TimeOutValue;             // seconds
+    public nuint DataBufferOffset;
+    public uint SenseInfoOffset;
+    public fixed byte Cdb[16];
 }
 
 /// <summary>ATA_PASS_THROUGH_EX — data buffer sits at DataBufferOffset inside the same allocation.</summary>

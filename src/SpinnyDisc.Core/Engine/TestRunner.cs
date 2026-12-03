@@ -162,8 +162,11 @@ public sealed unsafe class TestRunner
             ["usbBridge"] = _disk.UsbVidPid ?? "",
             ["ancestors"] = string.Join(" <- ", _disk.AncestorIds),
         };
-        // ATA identify reaches past lying USB bridges.
-        if (_handle is not null && SmartReader.TryIdentify(_handle.Handle) is { } id)
+        // ATA identify reaches past lying USB bridges. Needs an R+W handle —
+        // the engine's is read-only.
+        using var qh = SmartReader.OpenQueryHandle(_disk.Path);
+        var ih = qh ?? _handle?.Handle;
+        if (ih is not null && SmartReader.TryIdentify(ih) is { } id)
         {
             extra["driveModel"] = id.model;
             extra["driveSerial"] = id.serial;
@@ -176,8 +179,8 @@ public sealed unsafe class TestRunner
     {
         _report.SmartBefore = _handle is null ? null : SmartReader.Capture(_disk, _handle.Handle);
         Emit(EventKind.SmartSnapshot, phase: "SmartBaseline",
-            detail: _report.SmartBefore?.Transport ?? "unavailable",
-            extra: _report.SmartBefore?.Fields?.ToDictionary(kv => kv.Key, kv => (object)kv.Value));
+            detail: SmartDetail(_report.SmartBefore),
+            extra: SmartExtra(_report.SmartBefore));
     }
 
     private void PhaseSmartDelta()
@@ -185,8 +188,20 @@ public sealed unsafe class TestRunner
         if (_handle is null) return;
         _report.SmartAfter = SmartReader.Capture(_disk, _handle.Handle);
         Emit(EventKind.SmartSnapshot, phase: "SmartDelta",
-            detail: _report.SmartAfter.Transport,
-            extra: _report.SmartAfter.Fields?.ToDictionary(kv => kv.Key, kv => (object)kv.Value));
+            detail: SmartDetail(_report.SmartAfter),
+            extra: SmartExtra(_report.SmartAfter));
+    }
+
+    private static string SmartDetail(SmartSnapshot? s) =>
+        s is null ? "unavailable" : s.Available ? s.Transport : $"none — {s.Failure}";
+
+    private static Dictionary<string, object>? SmartExtra(SmartSnapshot? s)
+    {
+        if (s is null) return null;
+        var d = s.Fields.ToDictionary(kv => kv.Key, kv => (object)kv.Value);
+        if (s.Failure is { } f) d["_failure"] = f;
+        if (s.Attempts.Count > 0) d["_attempts"] = string.Join(" | ", s.Attempts);
+        return d;
     }
 
     private void PhaseReadSweep()

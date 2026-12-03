@@ -108,8 +108,9 @@ public class StructLayoutTests
         Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<AtaPassThroughEx>()); // pad to 8-align DataBufferOffset on x64
         Assert.Equal(36, System.Runtime.InteropServices.Marshal.SizeOf<StorageDeviceDescriptorHeader>());
         Assert.Equal(32, System.Runtime.InteropServices.Marshal.SizeOf<StorageAdapterDescriptor>());
-        Assert.Equal(96, System.Runtime.InteropServices.Marshal.SizeOf<StorageProtocolCommand>());
-        Assert.Equal(24, System.Runtime.InteropServices.Marshal.SizeOf<StorageProtocolSpecificData>());
+        Assert.Equal(80, System.Runtime.InteropServices.Marshal.SizeOf<StorageProtocolCommand>());
+        Assert.Equal(40, System.Runtime.InteropServices.Marshal.SizeOf<StorageProtocolSpecificData>());
+        Assert.Equal(48, System.Runtime.InteropServices.Marshal.SizeOf<StorageProtocolDataDescriptor>());
         Assert.Equal(12, System.Runtime.InteropServices.Marshal.SizeOf<StorageDeviceNumber>());
     }
 }
